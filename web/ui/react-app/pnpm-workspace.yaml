@@ -19,3 +19,6 @@ allowBuilds:
 minimumReleaseAge: 4320
 minimumReleaseAgeStrict: true
 blockExoticSubdeps: true
+minimumReleaseAgeExclude:
+  # Renovate security update: http-proxy-middleware@4.2.2
+  - http-proxy-middleware@4.2.2
