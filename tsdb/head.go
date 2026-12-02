@@ -131,6 +131,12 @@ type Head struct {
 	// exists only in memory. The records must stay in the WAL until
 	// out-of-order compaction writes the WBL into a block.
 	wblPinnedSeriesRefs map[chunks.HeadSeriesRef]struct{}
+	// wblDeletedSeries are series that the head garbage collected after out-of-order compaction wrote
+	// their out-of-order data to a block, while the WBL can still hold records of them: the compaction
+	// cuts the WBL before it m-maps the out-of-order head chunks, so samples appended in between are in
+	// both the block and the WBL segments that the compaction keeps. Their series records must stay in
+	// the WAL, and in chunk snapshots, until the WBL truncation removes those segments.
+	wblDeletedSeries map[chunks.HeadSeriesRef]wblDeletedSeries
 
 	// aliasedMmapMaxFile is the highest head chunk file holding m-mapped chunks that WAL replay
 	// attached to a series that the head holds under a different reference, or -1. Like the WBL
@@ -550,6 +556,7 @@ func (h *Head) resetInMemoryState() error {
 	h.tombstones = tombstones.NewMemTombstones()
 	h.walExpiries = map[chunks.HeadSeriesRef]int64{}
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
+	h.wblDeletedSeries = map[chunks.HeadSeriesRef]wblDeletedSeries{}
 	h.aliasedMmapMaxFile.Store(-1)
 	h.chunkRange.Store(h.opts.ChunkRange)
 	h.minTime.Store(math.MaxInt64)
@@ -1812,6 +1819,14 @@ func (h *Head) updateWALExpiry(id chunks.HeadSeriesRef, keepUntil int64) {
 	h.walExpiries[id] = max(keepUntil, h.walExpiries[id])
 }
 
+// wblDeletedSeries is a series in Head.wblDeletedSeries.
+type wblDeletedSeries struct {
+	lset labels.Labels
+	// segment is the WBL segment that was current when the series was deleted. Its records are in
+	// this segment or an earlier one.
+	segment int
+}
+
 // pinWBLSeriesRefs marks series references that the WBL uses. WAL replay maps
 // each one onto a series that the head holds under a different reference. These
 // series records must stay in the WAL until out-of-order compaction writes the
@@ -1844,6 +1859,45 @@ func (h *Head) releaseWBLPinnedSeriesRefs() {
 	h.wblPinnedSeriesRefs = map[chunks.HeadSeriesRef]struct{}{}
 }
 
+// addWBLDeletedSeries records garbage collected series that had out-of-order data, whose records
+// the WBL can still hold.
+func (h *Head) addWBLDeletedSeries(deleted map[chunks.HeadSeriesRef]labels.Labels) {
+	if h.wbl == nil || len(deleted) == 0 {
+		return
+	}
+	segment, _, err := h.wbl.LastSegmentAndOffset()
+	if err != nil {
+		h.logger.Warn("Failed to get the last WBL segment, keeping deleted series records until the next WBL truncation", "err", err)
+		segment = math.MaxInt
+	}
+	h.wblPinnedSeriesRefsMtx.Lock()
+	defer h.wblPinnedSeriesRefsMtx.Unlock()
+	for ref, lset := range deleted {
+		h.wblDeletedSeries[ref] = wblDeletedSeries{lset: lset, segment: segment}
+	}
+}
+
+func (h *Head) isWBLDeletedSeries(id chunks.HeadSeriesRef) bool {
+	h.wblPinnedSeriesRefsMtx.Lock()
+	defer h.wblPinnedSeriesRefsMtx.Unlock()
+
+	_, ok := h.wblDeletedSeries[id]
+	return ok
+}
+
+// releaseWBLDeletedSeries forgets the deleted series whose records can only be in WBL segments
+// before firstKeptSegment. Call it after truncation removes those segments.
+func (h *Head) releaseWBLDeletedSeries(firstKeptSegment int) {
+	h.wblPinnedSeriesRefsMtx.Lock()
+	defer h.wblPinnedSeriesRefsMtx.Unlock()
+
+	for ref, s := range h.wblDeletedSeries {
+		if s.segment < firstKeptSegment {
+			delete(h.wblDeletedSeries, ref)
+		}
+	}
+}
+
 // keepSeriesInWALCheckpointFn returns a function that is used to determine whether a series record should be kept in the checkpoint.
 // mint is the time before which data in the WAL is being truncated.
 func (h *Head) keepSeriesInWALCheckpointFn(mint int64) func(id chunks.HeadSeriesRef) bool {
@@ -1859,6 +1913,9 @@ func (h *Head) keepSeriesInWALCheckpointFn(mint int64) func(id chunks.HeadSeries
 		// sample has a timestamp below the in-order data that the checkpoint
 		// truncates.
 		if h.isWBLPinnedSeriesRef(id) {
+			return true
+		}
+		if h.isWBLDeletedSeries(id) {
 			return true
 		}
 
@@ -1971,6 +2028,7 @@ func (h *Head) truncateOOO(lastWBLFile int, newMinOOOMmapRef chunks.ChunkDiskMap
 	// The truncated segments held every WBL record from before the last replay.
 	// No reference that the replay made is still necessary.
 	h.releaseWBLPinnedSeriesRefs()
+	h.releaseWBLDeletedSeries(lastWBLFile)
 	return nil
 }
 
@@ -2036,9 +2094,18 @@ func (h *Head) noteAliasedMmappedChunks(chunks ...[]*mmappedChunk) {
 // maps onto the series of the head. A chunk snapshot doesn't store that mapping.
 func (h *Head) dependsOnWALReferenceMapping() bool {
 	h.wblPinnedSeriesRefsMtx.Lock()
-	pinned := len(h.wblPinnedSeriesRefs)
-	h.wblPinnedSeriesRefsMtx.Unlock()
-	return pinned > 0 || h.aliasedMmapMaxFile.Load() >= 0
+	defer h.wblPinnedSeriesRefsMtx.Unlock()
+	if len(h.wblPinnedSeriesRefs) > 0 || h.aliasedMmapMaxFile.Load() >= 0 {
+		return true
+	}
+	// A snapshot can declare a deleted series whose records the WBL holds, but not under its own
+	// reference if a live series has its labels.
+	for _, s := range h.wblDeletedSeries {
+		if h.series.getByHash(s.lset.Hash(), s.lset) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 type Stats struct {
@@ -2289,7 +2356,8 @@ func (h *Head) gc() (actualInOrderMint, minOOOTime int64, minMmapFile int) {
 
 	// Drop old chunks and remember series IDs and hashes if they can be
 	// deleted entirely.
-	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile := h.series.gc(mint, minOOOMmapRef)
+	deleted, affected, chunksRemoved, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualInOrderMint, minOOOTime, minMmapFile, deletedWithOOO := h.series.gc(mint, minOOOMmapRef)
+	h.addWBLDeletedSeries(deletedWithOOO)
 	seriesRemoved := len(deleted)
 
 	h.metrics.seriesRemoved.Add(float64(seriesRemoved))
@@ -2814,7 +2882,9 @@ func newStripeSeries(stripeSize int, seriesCallback SeriesLifecycleCallback) *st
 // but the returned map goes into postings.Delete() which expects a map[storage.SeriesRef]struct
 // and there's no easy way to cast maps.
 // minMmapFile is the min mmap file number seen in the series (in-order and out-of-order) after gc'ing the series.
-func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int) {
+// deletedWithOOO are the deleted series that had out-of-order chunks before this call.
+func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (_ map[storage.SeriesRef]struct{}, _ map[labels.Label]struct{}, _, _, _, _ int, _, _ int64, minMmapFile int, deletedWithOOO map[chunks.HeadSeriesRef]labels.Labels) {
+	deletedWithOOO = map[chunks.HeadSeriesRef]labels.Labels{}
 	var (
 		deleted                       = map[storage.SeriesRef]struct{}{}
 		affected                      = map[labels.Label]struct{}{}
@@ -2833,6 +2903,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		defer series.Unlock()
 
 		wasMmapReady := series.headChunkCount.Load() >= 2
+		hadOOO := series.ooo != nil
 		rmChunks += series.truncateChunksBefore(mint, minOOOMmapRef)
 		if wasMmapReady && series.headChunkCount.Load() < 2 {
 			s.decMmapReady(series.ref)
@@ -2898,6 +2969,9 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		}
 
 		deleted[storage.SeriesRef(series.ref)] = struct{}{}
+		if hadOOO {
+			deletedWithOOO[series.ref] = series.lset
+		}
 		series.setGCed()
 		series.lset.Range(func(l labels.Label) { affected[l] = struct{}{} })
 		s.hashes[hashShard].del(hash, series.ref)
@@ -2911,7 +2985,7 @@ func (s *stripeSeries) gc(mint int64, minOOOMmapRef chunks.ChunkDiskMapperRef) (
 		actualMint = mint
 	}
 
-	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile
+	return deleted, affected, rmChunks, staleSeriesDeleted, histogramSeriesDeleted, histogramBucketsDeleted, actualMint, minOOOTime, minMmapFile, deletedWithOOO
 }
 
 // gcSeries removes eligible series from the head index and updates head metrics,
