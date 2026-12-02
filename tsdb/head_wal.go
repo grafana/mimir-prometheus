@@ -1414,6 +1414,11 @@ const (
 	chunkSnapshotRecordTypeSeries     uint8 = 1
 	chunkSnapshotRecordTypeTombstones uint8 = 2
 	chunkSnapshotRecordTypeExemplars  uint8 = 3
+	// chunkSnapshotRecordTypeLastSeriesID holds the highest series reference the head handed out.
+	// The WAL can hold records of series that the head garbage collected, with references higher
+	// than those of every series in the snapshot. A version that doesn't know this record type fails
+	// to load the snapshot, and replays the WAL instead.
+	chunkSnapshotRecordTypeLastSeriesID uint8 = 4
 )
 
 type chunkSnapshotRecord struct {
@@ -1622,6 +1627,11 @@ func (h *Head) ChunkSnapshot() (*ChunkSnapshotStats, error) {
 		buf  []byte
 		recs [][]byte
 	)
+	lastSeriesIDRec := encoding.Encbuf{}
+	lastSeriesIDRec.PutByte(chunkSnapshotRecordTypeLastSeriesID)
+	lastSeriesIDRec.PutUvarint64(h.lastSeriesID.Load())
+	recs = append(recs, lastSeriesIDRec.Get())
+
 	// Add all series to the snapshot.
 	stripeSize := h.series.size
 	for i := range stripeSize {
@@ -1946,6 +1956,20 @@ Outer:
 
 		rec := r.Record()
 		switch rec[0] {
+		case chunkSnapshotRecordTypeLastSeriesID:
+			decbuf := encoding.Decbuf{B: rec[1:]}
+			lastSeriesID := decbuf.Uvarint64()
+			if err := decbuf.Err(); err != nil {
+				loopErr = fmt.Errorf("decode last series ID: %w", err)
+				break Outer
+			}
+			for {
+				current := h.lastSeriesID.Load()
+				if current >= lastSeriesID || h.lastSeriesID.CompareAndSwap(current, lastSeriesID) {
+					break
+				}
+			}
+
 		case chunkSnapshotRecordTypeSeries:
 			numSeries++
 			csr, err := decodeSeriesFromChunkSnapshot(&dec, rec)
