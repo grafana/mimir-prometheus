@@ -985,7 +985,7 @@ func TestHead_LoadWALSeriesMissingAcrossSegments(t *testing.T) {
 	sr, err := wlog.NewSegmentsReader(w.Dir())
 	require.NoError(t, err)
 
-	err = head.loadWAL(wlog.NewReader(sr), syms, multiRef, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, 0)
+	err = head.loadWAL(wlog.NewReader(sr), syms, multiRef, nil, unknownSeriesRefs, mmappedChunks, oooMmappedChunks, 0)
 	require.NoError(t, err)
 
 	require.Equal(t, 1, unknownSeriesRefs.count())
