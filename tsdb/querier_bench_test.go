@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/hashcache"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/prometheus/prometheus/util/compression"
+	"github.com/prometheus/prometheus/util/testutil"
 )
 
 // Make entries ~50B in size, to emulate real-world high cardinality.
@@ -300,7 +301,7 @@ func createHeadForBenchmarkSelect(b *testing.B, numSeries int, addSeries func(ap
 	return h, db
 }
 
-func benchmarkSelect(b *testing.B, queryable storage.Queryable, numSeries int, sorted, sharding bool) {
+func benchmarkSelect(b *testing.B, queryable storage.Queryable, numSeries int, sorted, sharding bool, failAfter uint64) {
 	matcher := labels.MustNewMatcher(labels.MatchEqual, "foo", "bar")
 	b.ResetTimer()
 	for s := 1; s <= numSeries; s *= 10 {
@@ -311,7 +312,7 @@ func benchmarkSelect(b *testing.B, queryable storage.Queryable, numSeries int, s
 			require.NoError(b, err)
 
 			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for i := 0; b.Loop(); i++ {
 				var hints *storage.SelectHints
 				if sharding {
 					hints = &storage.SelectHints{
@@ -321,10 +322,16 @@ func benchmarkSelect(b *testing.B, queryable storage.Queryable, numSeries int, s
 						ShardCount: 16,
 					}
 				}
-				ss := q.Select(context.Background(), sorted, hints, matcher)
+				ctx := context.Background()
+				if failAfter > 0 {
+					ctx = &testutil.MockContextErrAfter{FailAfter: failAfter}
+				}
+				ss := q.Select(ctx, sorted, hints, matcher)
 				for ss.Next() {
 				}
-				require.NoError(b, ss.Err())
+				if failAfter == 0 {
+					require.NoError(b, ss.Err())
+				}
 			}
 			q.Close()
 		})
@@ -342,19 +349,23 @@ func BenchmarkQuerierSelect(b *testing.B) {
 
 	b.Run("Head", func(b *testing.B) {
 		b.Run("without sharding", func(b *testing.B) {
-			benchmarkSelect(b, db, numSeries, false, false)
+			benchmarkSelect(b, db, numSeries, false, false, 0)
 		})
 		b.Run("with sharding", func(b *testing.B) {
-			benchmarkSelect(b, db, numSeries, false, true)
+			benchmarkSelect(b, db, numSeries, false, true, 0)
 		})
 	})
 	b.Run("SortedHead", func(b *testing.B) {
 		b.Run("without sharding", func(b *testing.B) {
-			benchmarkSelect(b, db, numSeries, true, false)
+			benchmarkSelect(b, db, numSeries, true, false, 0)
 		})
 		b.Run("with sharding", func(b *testing.B) {
-			benchmarkSelect(b, db, numSeries, true, true)
+			benchmarkSelect(b, db, numSeries, true, true, 0)
 		})
+	})
+	// Cancel at the first context check after PostingsForMatchers, which is inside SortedPostings.
+	b.Run("SortedHeadCanceled", func(b *testing.B) {
+		benchmarkSelect(b, db, numSeries, true, false, 2)
 	})
 
 	tmpdir := b.TempDir()
@@ -369,10 +380,10 @@ func BenchmarkQuerierSelect(b *testing.B) {
 
 	b.Run("Block", func(b *testing.B) {
 		b.Run("without sharding", func(b *testing.B) {
-			benchmarkSelect(b, (*queryableBlock)(block), numSeries, false, false)
+			benchmarkSelect(b, (*queryableBlock)(block), numSeries, false, false, 0)
 		})
 		b.Run("with sharding", func(b *testing.B) {
-			benchmarkSelect(b, (*queryableBlock)(block), numSeries, false, true)
+			benchmarkSelect(b, (*queryableBlock)(block), numSeries, false, true, 0)
 		})
 	})
 }
@@ -399,7 +410,7 @@ func BenchmarkQuerierSelectWithOutOfOrder(b *testing.B) {
 	})
 
 	b.Run("Head", func(b *testing.B) {
-		benchmarkSelect(b, db, numSeries, false, false)
+		benchmarkSelect(b, db, numSeries, false, false, 0)
 	})
 }
 
@@ -437,6 +448,8 @@ func BenchmarkSearchLabelValues(b *testing.B) {
 					require.NoError(b, err)
 					b.Cleanup(func() { require.NoError(b, q.Close()) })
 					searcher := q.(storage.Searcher)
+					// A cursor page from the middle of the value range.
+					resumeAfter := fmt.Sprintf("metric_%06d%s", cardinality/2, postingsBenchSuffix)
 
 					for _, tc := range []struct {
 						name     string
@@ -447,6 +460,11 @@ func BenchmarkSearchLabelValues(b *testing.B) {
 						{"limit=100_filter", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_00"}}, nil},
 						{"limit=100_matcher", &storage.SearchHints{Limit: 100}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
 						{"limit=100_filter_matcher", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_00"}}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
+						{"limit=100_resume", &storage.SearchHints{Limit: 100, ResumeAfter: resumeAfter}, nil},
+						{"limit=100_resume_matcher", &storage.SearchHints{Limit: 100, ResumeAfter: resumeAfter}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
+						// The prefix accepts every value, so the page after the resume point is full.
+						{"limit=100_filter_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, ResumeAfter: resumeAfter}, nil},
+						{"limit=100_filter_matcher_resume", &storage.SearchHints{Limit: 100, Filter: prefixFilter{"metric_"}, ResumeAfter: resumeAfter}, []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "api")}},
 						{"unlimited", &storage.SearchHints{}, nil},
 					} {
 						b.Run(tc.name, func(b *testing.B) {
