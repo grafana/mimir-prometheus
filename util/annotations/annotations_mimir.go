@@ -70,6 +70,17 @@ func (a Annotations) WithoutDetails() Annotations {
 	return a
 }
 
+// mergedPosition returns the position of an annotation merged from annotations at pos and other.
+// It is pos, or other if pos is unknown (see Error.GetPosition). Annotations from a cache that
+// doesn't store positions have an unknown position, and the merged annotation should still show
+// the position of the others.
+func mergedPosition(pos, other posrange.PositionRange) posrange.PositionRange {
+	if pos.Start < 0 {
+		return other
+	}
+	return pos
+}
+
 func (e *annoErr) GetPosition() posrange.PositionRange {
 	return e.PositionRange
 }

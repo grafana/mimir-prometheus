@@ -369,10 +369,11 @@ func (e *histogramQuantileForcedMonotonicityErr) Merge(other error) error {
 	if e.Err.Error() != o.Err.Error() {
 		return e
 	}
+	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
+	o.PositionRange = mergedPosition(o.PositionRange, e.PositionRange)
 	if e.detailsStripped || o.detailsStripped {
 		return o.WithoutDetails()
 	}
-	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
 	if e.minTs < o.minTs {
 		o.minTs = e.minTs
 	}
@@ -544,10 +545,11 @@ func (e *startTimeOverlapErr) Merge(other error) error {
 	if e.Err.Error() != o.Err.Error() || e.metricName != o.metricName {
 		return e
 	}
+	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
+	o.PositionRange = mergedPosition(o.PositionRange, e.PositionRange)
 	if e.detailsStripped || o.detailsStripped {
 		return o.WithoutDetails()
 	}
-	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
 	o.count += e.count
 	return o
 }

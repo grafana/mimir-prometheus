@@ -276,6 +276,55 @@ func TestAnnotations_MergeWithAnotherTypeOfTheSameAnnotation(t *testing.T) {
 	}
 }
 
+func TestAnnotations_MergeKeepsKnownPosition(t *testing.T) {
+	pos := posrange.PositionRange{Start: 3, End: 8}
+	unknown := posrange.PositionRange{Start: -1, End: -1}
+	query := "lorem ipsum dolor sit amet"
+
+	testCases := map[string]struct {
+		annotation func(pos posrange.PositionRange) error
+		expected   string
+	}{
+		"histogram_quantile forced monotonicity": {
+			annotation: func(pos posrange.PositionRange) error {
+				return NewHistogramQuantileForcedMonotonicityInfo("series_1", pos, 1735084800000, 5, 50, 5.5)
+			},
+			expected: `PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series_1", from buckets 5 to 50, with a max diff of 5.5, over 2 samples from 2024-12-25T00:00:00Z to 2024-12-25T00:00:00Z (1:4)`,
+		},
+		"histogram_quantile forced monotonicity without details": {
+			annotation: func(pos posrange.PositionRange) error {
+				anno, _ := errors.AsType[Error](NewHistogramQuantileForcedMonotonicityInfo("series_1", pos, 1735084800000, 5, 50, 5.5))
+				return anno.WithoutDetails()
+			},
+			expected: `PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series_1" (1:4)`,
+		},
+		"start time overlap": {
+			annotation: func(pos posrange.PositionRange) error { return NewStartTimeOverlapWarning("test_metric", pos) },
+			expected:   `PromQL warning: sample has start time that overlaps with previous sample timestamp for metric "test_metric" (2 occurrences) (1:4)`,
+		},
+	}
+
+	for name, tc := range testCases {
+		for _, order := range []string{"unknown position first", "known position first"} {
+			t.Run(name+", "+order, func(t *testing.T) {
+				// For example, an annotation from a cache that doesn't store positions.
+				parts := []error{tc.annotation(unknown), tc.annotation(pos)}
+				if order == "known position first" {
+					slices.Reverse(parts)
+				}
+
+				var annos Annotations
+				for _, part := range parts {
+					annos.Add(part)
+				}
+
+				warnings, infos := annos.AsStrings(query, 0, 0)
+				require.Equal(t, []string{tc.expected}, append(warnings, infos...))
+			})
+		}
+	}
+}
+
 func TestAnnotations_MergeSameAnnotationsMoreThanOnce(t *testing.T) {
 	pos := posrange.PositionRange{Start: 3, End: 8}
 	query := "lorem ipsum dolor sit amet"
