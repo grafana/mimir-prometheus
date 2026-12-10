@@ -25,6 +25,11 @@ import (
 // Error is an annotation that can be serialized and rebuilt, for example in another
 // process. All kinds of annotations in this package implement it, and code outside this
 // package can define its own kinds that merge and render like the ones in this package.
+//
+// Merge must return a new annotation instead of changing the receiver or the given
+// error: the same annotation can be in more than one set of annotations, for example
+// when an expression that is used several times in a query is only evaluated once, and
+// each use must then be counted once.
 type Error interface {
 	annoError
 	// GetPosition returns the position of the expression that caused the annotation.
@@ -80,6 +85,11 @@ func (e *histogramQuantileForcedMonotonicityErr) WithoutDetails() error {
 	}
 }
 
+func (e *histogramQuantileForcedMonotonicityErr) clone() *histogramQuantileForcedMonotonicityErr {
+	c := *e
+	return &c
+}
+
 func (e *startTimeOverlapErr) GetPosition() posrange.PositionRange {
 	return e.PositionRange
 }
@@ -91,6 +101,11 @@ func (e *startTimeOverlapErr) WithoutDetails() error {
 		metricName:      e.metricName,
 		detailsStripped: true,
 	}
+}
+
+func (e *startTimeOverlapErr) clone() *startTimeOverlapErr {
+	c := *e
+	return &c
 }
 
 // HistogramQuantileForcedMonotonicityDetails holds what a histogram_quantile forced

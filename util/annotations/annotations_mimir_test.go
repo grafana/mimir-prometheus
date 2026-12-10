@@ -234,3 +234,34 @@ func TestAnnotations_WithoutDetails(t *testing.T) {
 	require.ElementsMatch(t, expectedWarnings, warnings)
 	require.Equal(t, []string{hqInfo}, infos)
 }
+
+func TestAnnotations_MergeSameAnnotationsMoreThanOnce(t *testing.T) {
+	pos := posrange.PositionRange{Start: 3, End: 8}
+	query := "lorem ipsum dolor sit amet"
+
+	// The annotations of an expression that is evaluated once and used three times.
+	var shared Annotations
+	shared.Add(newTestMimirCustomWarning(1.5, pos, 12, 14))
+	shared.Add(NewStartTimeOverlapWarning("test_metric", pos))
+	shared.Add(NewHistogramQuantileForcedMonotonicityInfo("series_1", pos, 1735084800000, 5, 50, 5.5))
+	sharedWarnings, sharedInfos := shared.AsStrings(query, 0, 0)
+
+	var total Annotations
+	for range 3 {
+		total.Merge(shared)
+	}
+
+	warnings, infos := total.AsStrings(query, 0, 0)
+	require.ElementsMatch(t, []string{
+		"PromQL warning: custom value set to 1.5, 3 instances with smallest 12 and biggest 14 (1:4)",
+		`PromQL warning: sample has start time that overlaps with previous sample timestamp for metric "test_metric" (3 occurrences) (1:4)`,
+	}, warnings)
+	require.Equal(t, []string{
+		`PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series_1", from buckets 5 to 50, with a max diff of 5.5, over 3 samples from 2024-12-25T00:00:00Z to 2024-12-25T00:00:00Z (1:4)`,
+	}, infos)
+
+	// Merging doesn't change the shared annotations.
+	warnings, infos = shared.AsStrings(query, 0, 0)
+	require.ElementsMatch(t, sharedWarnings, warnings)
+	require.Equal(t, sharedInfos, infos)
+}

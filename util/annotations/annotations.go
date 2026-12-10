@@ -372,6 +372,7 @@ func (e *histogramQuantileForcedMonotonicityErr) Merge(other error) error {
 	if e.detailsStripped || o.detailsStripped {
 		return o.WithoutDetails()
 	}
+	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
 	if e.minTs < o.minTs {
 		o.minTs = e.minTs
 	}
@@ -546,6 +547,7 @@ func (e *startTimeOverlapErr) Merge(other error) error {
 	if e.detailsStripped || o.detailsStripped {
 		return o.WithoutDetails()
 	}
+	o = o.clone() // Merge must not change other, see Error in annotations_mimir.go.
 	o.count += e.count
 	return o
 }
