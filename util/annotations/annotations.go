@@ -364,7 +364,7 @@ func (e *histogramQuantileForcedMonotonicityErr) Merge(other error) error {
 	o := &histogramQuantileForcedMonotonicityErr{}
 	ok := errors.As(other, &o)
 	if !ok {
-		return e
+		return e.WithoutDetails() // See Error in annotations_mimir.go.
 	}
 	if e.Err.Error() != o.Err.Error() {
 		return e
@@ -539,7 +539,7 @@ func (e *startTimeOverlapErr) Merge(other error) error {
 	var o *startTimeOverlapErr
 	ok := errors.As(other, &o)
 	if !ok {
-		return e
+		return e.WithoutDetails() // See Error in annotations_mimir.go.
 	}
 	if e.Err.Error() != o.Err.Error() || e.metricName != o.metricName {
 		return e

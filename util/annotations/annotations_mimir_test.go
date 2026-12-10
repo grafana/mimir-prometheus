@@ -158,7 +158,7 @@ func (e *testMimirCustomError) Merge(other error) error {
 	o := &testMimirCustomError{}
 	ok := errors.As(other, &o)
 	if !ok {
-		return e
+		return e.WithoutDetails() // See Error.
 	}
 	if e.Err.Error() != o.Err.Error() || len(e.Min) != len(o.Min) || len(e.Max) != len(o.Max) {
 		return e
@@ -233,6 +233,47 @@ func TestAnnotations_WithoutDetails(t *testing.T) {
 	warnings, infos = withDetails.AsStrings(query, 0, 0)
 	require.ElementsMatch(t, expectedWarnings, warnings)
 	require.Equal(t, []string{hqInfo}, infos)
+}
+
+func TestAnnotations_MergeWithAnotherTypeOfTheSameAnnotation(t *testing.T) {
+	pos := posrange.PositionRange{Start: 3, End: 8}
+	query := "lorem ipsum dolor sit amet"
+
+	testCases := map[string]struct {
+		withDetails func() error
+		expected    string
+	}{
+		"histogram_quantile forced monotonicity": {
+			withDetails: func() error {
+				return NewHistogramQuantileForcedMonotonicityInfo("series_1", pos, 1735084800000, 5, 50, 5.5)
+			},
+			expected: `PromQL info: input to histogram_quantile needed to be fixed for monotonicity (see https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) for metric name "series_1" (1:4)`,
+		},
+		"start time overlap": {
+			withDetails: func() error { return NewStartTimeOverlapWarning("test_metric", pos) },
+			expected:    `PromQL warning: sample has start time that overlaps with previous sample timestamp for metric "test_metric" (1:4)`,
+		},
+		"kind defined outside this package": {
+			withDetails: func() error { return newTestMimirCustomWarning(1.5, pos, 12, 14) },
+			expected:    "PromQL warning: custom value set to 1.5 (1:4)",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			// The same annotation, but of another type, for example rebuilt from its message by a
+			// process that doesn't know its type. Its details are not known.
+			withoutType := &annoErr{PositionRange: pos, Err: errors.New(tc.withDetails().Error())}
+
+			var annos Annotations
+			annos.Add(withoutType)
+			annos.Add(tc.withDetails())
+			annos.Add(tc.withDetails())
+
+			warnings, infos := annos.AsStrings(query, 0, 0)
+			require.Equal(t, []string{tc.expected}, append(warnings, infos...))
+		})
+	}
 }
 
 func TestAnnotations_MergeSameAnnotationsMoreThanOnce(t *testing.T) {

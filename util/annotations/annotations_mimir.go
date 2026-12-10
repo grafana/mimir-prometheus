@@ -30,6 +30,11 @@ import (
 // error: the same annotation can be in more than one set of annotations, for example
 // when an expression that is used several times in a query is only evaluated once, and
 // each use must then be counted once.
+//
+// If Merge gets an annotation of another type, it must return one without details (see
+// WithoutDetails). Annotations.Add only merges annotations with the same Error(), so the other
+// annotation is the same one without its type, for example one rebuilt from a string by a
+// process of an older version. Its details are not known, so adding them up is not possible.
 type Error interface {
 	annoError
 	// GetPosition returns the position of the expression that caused the annotation.
