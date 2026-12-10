@@ -85,6 +85,17 @@ func (e *histogramQuantileForcedMonotonicityErr) WithoutDetails() error {
 	}
 }
 
+// HistogramQuantileForcedMonotonicityKind identifies histogram_quantile forced monotonicity
+// annotations in their serialized form. It must not change, because processes of different
+// versions use it to agree on what a serialized annotation is.
+const HistogramQuantileForcedMonotonicityKind = "histogram_quantile_forced_monotonicity"
+
+// AnnotationKind returns HistogramQuantileForcedMonotonicityKind, so that code that serializes
+// annotations can find how to serialize this one without trying each kind it knows.
+func (*histogramQuantileForcedMonotonicityErr) AnnotationKind() string {
+	return HistogramQuantileForcedMonotonicityKind
+}
+
 func (e *histogramQuantileForcedMonotonicityErr) clone() *histogramQuantileForcedMonotonicityErr {
 	c := *e
 	return &c
