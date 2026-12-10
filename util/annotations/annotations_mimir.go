@@ -32,6 +32,13 @@ type Error interface {
 	// annotation was rebuilt from a serialized form that did not include it. Render
 	// then shows no position.
 	GetPosition() posrange.PositionRange
+	// WithoutDetails returns a copy of the annotation that renders without any details
+	// accumulated by merging, such as sample counts and time ranges, or the annotation itself
+	// if it has no details. Merging with an annotation without details also gives one without
+	// details. This is for annotations merged from parts that can overlap, for example cached
+	// results that cover more than the query, where adding up the details would give wrong
+	// numbers.
+	WithoutDetails() error
 }
 
 var (
@@ -40,16 +47,50 @@ var (
 	_ Error = (*startTimeOverlapErr)(nil)
 )
 
+// WithoutDetails replaces each annotation in the map in-place with a copy without details
+// (see Error.WithoutDetails), and returns the modified Annotations for convenience. Use it
+// when the annotations were merged from parts that can overlap, so that details such as sample
+// counts would be wrong.
+func (a Annotations) WithoutDetails() Annotations {
+	for key, err := range a {
+		if anErr, ok := errors.AsType[Error](err); ok {
+			a[key] = anErr.WithoutDetails()
+		}
+	}
+	return a
+}
+
 func (e *annoErr) GetPosition() posrange.PositionRange {
 	return e.PositionRange
+}
+
+func (e *annoErr) WithoutDetails() error {
+	return e
 }
 
 func (e *histogramQuantileForcedMonotonicityErr) GetPosition() posrange.PositionRange {
 	return e.PositionRange
 }
 
+func (e *histogramQuantileForcedMonotonicityErr) WithoutDetails() error {
+	return &histogramQuantileForcedMonotonicityErr{
+		PositionRange:   e.PositionRange,
+		Err:             e.Err,
+		detailsStripped: true,
+	}
+}
+
 func (e *startTimeOverlapErr) GetPosition() posrange.PositionRange {
 	return e.PositionRange
+}
+
+func (e *startTimeOverlapErr) WithoutDetails() error {
+	return &startTimeOverlapErr{
+		PositionRange:   e.PositionRange,
+		Err:             e.Err,
+		metricName:      e.metricName,
+		detailsStripped: true,
+	}
 }
 
 // HistogramQuantileForcedMonotonicityDetails holds what a histogram_quantile forced
@@ -60,6 +101,9 @@ type HistogramQuantileForcedMonotonicityDetails struct {
 	MinBucket, MaxBucket, MaxDiff float64
 	// Count is the number of times the annotation was merged with another one.
 	Count int
+	// DetailsStripped is true if the annotation renders without details, see
+	// WithoutDetails. The other fields are then not used.
+	DetailsStripped bool
 }
 
 // GetHistogramQuantileForcedMonotonicityDetails returns the details of err, or false
@@ -70,12 +114,13 @@ func GetHistogramQuantileForcedMonotonicityDetails(err error) (HistogramQuantile
 		return HistogramQuantileForcedMonotonicityDetails{}, false
 	}
 	return HistogramQuantileForcedMonotonicityDetails{
-		MinTs:     e.minTs,
-		MaxTs:     e.maxTs,
-		MinBucket: e.minBucket,
-		MaxBucket: e.maxBucket,
-		MaxDiff:   e.maxDiff,
-		Count:     e.count,
+		MinTs:           e.minTs,
+		MaxTs:           e.maxTs,
+		MinBucket:       e.minBucket,
+		MaxBucket:       e.maxBucket,
+		MaxDiff:         e.maxDiff,
+		Count:           e.count,
+		DetailsStripped: e.detailsStripped,
 	}, true
 }
 
@@ -84,13 +129,14 @@ func GetHistogramQuantileForcedMonotonicityDetails(err error) (HistogramQuantile
 // annotation's Error(), and must wrap HistogramQuantileForcedMonotonicityInfo.
 func NewHistogramQuantileForcedMonotonicityInfoWithDetails(err error, pos posrange.PositionRange, details HistogramQuantileForcedMonotonicityDetails) error {
 	return &histogramQuantileForcedMonotonicityErr{
-		PositionRange: pos,
-		Err:           err,
-		minTs:         details.MinTs,
-		maxTs:         details.MaxTs,
-		minBucket:     details.MinBucket,
-		maxBucket:     details.MaxBucket,
-		maxDiff:       details.MaxDiff,
-		count:         details.Count,
+		PositionRange:   pos,
+		Err:             err,
+		minTs:           details.MinTs,
+		maxTs:           details.MaxTs,
+		minBucket:       details.MinBucket,
+		maxBucket:       details.MaxBucket,
+		maxDiff:         details.MaxDiff,
+		count:           details.Count,
+		detailsStripped: details.DetailsStripped,
 	}
 }
