@@ -216,7 +216,7 @@ func (e *annoErr) Merge(_ error) error {
 // renderPosition returns the " (line:col)" suffix for an annotation, or an empty
 // string when there is no query to compute it from.
 func renderPosition(pos posrange.PositionRange, query string) string {
-	if query == "" {
+	if query == "" || pos.Start < 0 {
 		return ""
 	}
 	return fmt.Sprintf(" (%s)", pos.StartPosInput(query, 0))
