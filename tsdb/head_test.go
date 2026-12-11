@@ -2638,7 +2638,7 @@ func TestWalRepair_DecodingError(t *testing.T) {
 						require.Equal(t, 0.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal))
 						initErr := h.Init(math.MinInt64)
 
-						var cerr *wlog.CorruptionErr
+						var cerr *wlog.WLCorruptionErr
 						require.ErrorAs(t, initErr, &cerr, "reading the wal didn't return corruption error")
 						require.NoError(t, h.Close()) // Head will close the wal as well.
 					}
@@ -2716,7 +2716,7 @@ func TestWblRepair_DecodingError(t *testing.T) {
 				var elb *errLoadWbl
 				require.ErrorAs(t, initErr, &elb) // Wbl errors are wrapped into errLoadWbl, make sure we can unwrap it.
 
-				var cerr *wlog.CorruptionErr
+				var cerr *wlog.WLCorruptionErr
 				require.ErrorAs(t, initErr, &cerr, "reading the wal didn't return corruption error")
 				require.NoError(t, h.Close()) // Head will close the wal as well.
 			}
@@ -2784,7 +2784,7 @@ func TestHead_TruncateWAL_IncrementsCorruptionMetricOnCorruptedSegment(t *testin
 	h.lastWALTruncationTime.Store(0)
 	err = h.truncateWAL(100)
 	require.Error(t, err)
-	var cerr *wlog.CorruptionErr
+	var cerr *wlog.WLCorruptionErr
 	require.ErrorAs(t, err, &cerr, "checkpoint creation should report a WAL corruption error")
 	require.Equal(t, 1.0, prom_testutil.ToFloat64(h.metrics.walCorruptionsTotal))
 }
