@@ -303,9 +303,12 @@ jobs:
           enable_npm: true
           cache_key_suffix: parser
       - run: make install-goyacc check-generated-parser
-      - run: make check-generated-promql-functions
+      - if: false # We don't care about this in mimir-prometheus.
+        run: make check-generated-promql-functions
       - name: Test release scripts
         run: make test-scripts
+      - name: Test upstream merge script
+        run: ./scripts/merge-upstream-prometheus_test.sh
   golangci:
     name: golangci-lint
     runs-on: ubuntu-latest
@@ -356,6 +359,7 @@ jobs:
     uses: $/.github/workflows/fuzzing.yml
     if: github.event_name == 'pull_request' && github.repository == 'prometheus/prometheus'
   codeql:
+    if: false # We don't care about this in mimir-prometheus.
     uses: $/.github/workflows/codeql-analysis.yml
     permissions:
       contents: read
@@ -510,14 +514,12 @@ jobs:
       - test_go_more
       - golangci
       - fuzzing_mimir
-      - codeql
     if: |
       failure() && (
         needs.test_go.result == 'failure' ||
         needs.test_go_more.result == 'failure' ||
         needs.golangci.result == 'failure' ||
-        needs.fuzzing_mimir.result == 'failure' ||
-        needs.codeql.result == 'failure'
+        needs.fuzzing_mimir.result == 'failure'
       )
     permissions:
       contents: read

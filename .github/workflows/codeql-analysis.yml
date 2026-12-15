@@ -12,6 +12,7 @@ jobs:
   analyze:
     name: Analyze
     runs-on: ubuntu-latest
+    if: false # We don't care about this in mimir-prometheus.
     permissions:
       contents: read
       security-events: write
