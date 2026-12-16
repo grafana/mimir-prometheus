@@ -3383,6 +3383,12 @@ groups:
 		"job:latency_seconds:rate5m": {
 			Type: model.MetricTypeGaugeHistogram,
 		},
+		alertMetricName: {
+			Type: model.MetricTypeGauge,
+		},
+		alertForStateMetricName: {
+			Type: model.MetricTypeGauge,
+		},
 	}
 
 	t.Run("storage=tsdb", func(t *testing.T) {
@@ -3460,6 +3466,12 @@ groups:
 				Type: model.MetricTypeGauge,
 				Unit: "requests_per_second",
 				Help: "Per-job HTTP request rate.",
+			},
+			alertMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+			alertForStateMetricName: {
+				Type: model.MetricTypeGauge,
 			},
 		}, got)
 	})
@@ -3602,12 +3614,14 @@ groups:
 			),
 			alertMetricName: labels.FromStrings(
 				model.MetricNameLabel, alertMetricName,
+				model.MetricTypeLabel, "gauge",
 				labels.AlertName, "HighRequests",
 				alertStateLabel, "firing",
 				"job", "api",
 			),
 			alertForStateMetricName: labels.FromStrings(
 				model.MetricNameLabel, alertForStateMetricName,
+				model.MetricTypeLabel, "gauge",
 				labels.AlertName, "HighRequests",
 				"job", "api",
 			),
@@ -3646,6 +3660,12 @@ groups:
 			},
 			"job:latency_seconds:rate5m": {
 				Type: model.MetricTypeGaugeHistogram,
+			},
+			alertMetricName: {
+				Type: model.MetricTypeGauge,
+			},
+			alertForStateMetricName: {
+				Type: model.MetricTypeGauge,
 			},
 		}, got)
 	})
@@ -3867,7 +3887,7 @@ func TestAlertingRuleSchemaLabelsAndRestoreForState(t *testing.T) {
 		// Restored ActiveAt shifts by downDuration (restoreTime - baseTime = 2m) from baseTime.
 		require.Equal(t, baseTime.Add(2*time.Minute), alerts[0].ActiveAt)
 
-		// Subsequent evaluation writes clean ALERTS and ALERTS_FOR_STATE series without __type__ or __unit__.
+		// Subsequent evaluation writes ALERTS and ALERTS_FOR_STATE with gauge type and no leaked unit.
 		evalTime := restoreTime.Add(time.Minute)
 		restoredGroup.Eval(t.Context(), evalTime)
 
@@ -3878,7 +3898,7 @@ func TestAlertingRuleSchemaLabelsAndRestoreForState(t *testing.T) {
 		for _, metricName := range []string{alertMetricName, alertForStateMetricName} {
 			ss := q.Select(t.Context(), false, nil, labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, metricName))
 			require.True(t, ss.Next())
-			require.Empty(t, ss.At().Labels().Get(model.MetricTypeLabel))
+			require.Equal(t, string(model.MetricTypeGauge), ss.At().Labels().Get(model.MetricTypeLabel))
 			require.Empty(t, ss.At().Labels().Get(model.MetricUnitLabel))
 			require.False(t, ss.Next())
 			require.NoError(t, ss.Err())
