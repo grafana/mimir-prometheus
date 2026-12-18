@@ -39,6 +39,12 @@ init_repo() {
 package ui
 // v1
 EOF
+    cat > web/ui/assets_embed.go <<'EOF'
+//go:build builtinassets
+
+package ui
+// embed v1
+EOF
     echo "lock v1" > web/ui/pnpm-lock.yaml
     echo "app v1" > web/ui/mantine-ui/app.ts
     echo "module tools" > web/ui/mantine-ui/src/promql/tools/go.mod
@@ -61,7 +67,7 @@ EOF
     git commit -q -m "upstream init"
 
     git checkout -q -b fork
-    git rm -rfq -- web/ui ':!web/ui/ui.go' .github/workflows/buf-lint.yml .github/workflows/repo_sync.yml
+    git rm -rfq -- web/ui ':!web/ui/ui.go' ':!web/ui/assets_embed.go' .github/workflows/buf-lint.yml .github/workflows/repo_sync.yml
     cat > go.work <<'EOF'
 go 1.26.10
 
@@ -91,6 +97,12 @@ case_clean_drop_and_gowork_conflict() {
     cat > web/ui/ui.go <<'EOF'
 package ui
 // v2
+EOF
+    cat > web/ui/assets_embed.go <<'EOF'
+//go:build builtinassets
+
+package ui
+// embed v2
 EOF
     echo "lock v2" > web/ui/pnpm-lock.yaml
     echo "app v2" > web/ui/mantine-ui/app.ts
@@ -127,7 +139,7 @@ EOF
 
   local tree
   tree="$(git -C "${dir}" ls-tree -r --name-only HEAD)"
-  if echo "${tree}" | grep -E '^web/ui/' | grep -vx 'web/ui/ui.go' | grep -q .; then
+  if echo "${tree}" | grep -E '^web/ui/' | grep -vxE 'web/ui/(ui|assets_embed)\.go' | grep -q .; then
     fail "${name}" "unexpected web/ui files remained: ${tree}"
     return
   fi
@@ -137,6 +149,10 @@ EOF
   fi
   if ! grep -q '// v2' "${dir}/web/ui/ui.go"; then
     fail "${name}" "web/ui/ui.go did not receive upstream update"
+    return
+  fi
+  if ! grep -q '// embed v2' "${dir}/web/ui/assets_embed.go"; then
+    fail "${name}" "web/ui/assets_embed.go did not receive upstream update"
     return
   fi
   if ! grep -q 'go 1.27.0' "${dir}/go.work" || ! grep -q './newmod' "${dir}/go.work"; then
@@ -360,7 +376,7 @@ case_second_consecutive_merge() {
     fail "${name}" "expected exit 0, got ${rc}"
     return
   fi
-  if git -C "${dir}" ls-tree -r --name-only HEAD | grep -E '^web/ui/' | grep -vx 'web/ui/ui.go' | grep -q .; then
+  if git -C "${dir}" ls-tree -r --name-only HEAD | grep -E '^web/ui/' | grep -vxE 'web/ui/(ui|assets_embed)\.go' | grep -q .; then
     fail "${name}" "dropped web/ui files reappeared on second merge"
     return
   fi

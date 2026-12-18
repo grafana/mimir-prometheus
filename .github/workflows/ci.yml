@@ -24,7 +24,12 @@ jobs:
         with:
           enable_npm: true
           cache_key_suffix: race
-      - run: make GO_ONLY=1 SKIP_GOLANGCI_LINT=1
+      - run: |
+          # Skip UI asset build (dropped in mimir-prometheus) while running the rest of common-all.
+          make GO_ONLY=1 SKIP_GOLANGCI_LINT=1 precheck style check_license yamllint unused
+          go build ./cmd/prometheus
+          go build ./cmd/promtool
+          make GO_ONLY=1 SKIP_GOLANGCI_LINT=1 test
       - run: go test ./tsdb/ -test.tsdb-isolation=false
       - run: make -C documentation/examples/remote_storage
       - run: make -C documentation/examples

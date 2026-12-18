@@ -62,11 +62,14 @@ if git merge-base --is-ancestor "${upstream_ref}" HEAD; then
 fi
 
 # Paths intentionally dropped in mimir-prometheus. Standard git pathspecs keep
-# web/ui/ui.go (imported by web/web.go) while dropping the Web UI / pnpm files
+# web/ui/ui.go (imported by web/web.go) and web/ui/assets_embed.go (build-tagged
+# builtinassets; sole importer of github.com/prometheus/common/assets so go.mod
+# and go.sum stay identical to upstream) while dropping the Web UI / pnpm files
 # and fork-deleted upstream GitHub Actions workflows.
 drop_paths=(
   'web/ui'
   ':!web/ui/ui.go'
+  ':!web/ui/assets_embed.go'
   '.github/workflows/approve-workflows.yml'
   '.github/workflows/buf-lint.yml'
   '.github/workflows/container_description.yml'
