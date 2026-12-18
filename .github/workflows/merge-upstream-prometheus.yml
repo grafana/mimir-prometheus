@@ -154,27 +154,22 @@ jobs:
 
           echo "Attempting to merge $UPSTREAM_COMMIT..."
 
-          # Attempt the merge
-          if git merge "$UPSTREAM_COMMIT" --no-edit; then
-            echo "merge_result=success" >> $GITHUB_OUTPUT
+          # Attempt the merge (automatically drops excluded Web UI / workflow paths)
+          rc=0
+          ./scripts/merge-upstream-prometheus.sh "$UPSTREAM_COMMIT" || rc=$?
+
+          if [[ "$rc" -eq 0 ]]; then
+            echo "merge_result=success" >> "$GITHUB_OUTPUT"
             echo "Merge successful!"
             git log --oneline -1
-          else
-            # Reset to clean state
+          elif [[ "$rc" -eq 2 ]]; then
+            echo "merge_result=conflicts" >> "$GITHUB_OUTPUT"
+            echo "Merge conflicts detected in:"
+            git diff --name-only --diff-filter=U
             git merge --abort
-
-            # Check if conflicts exist
-            git merge "$UPSTREAM_COMMIT" --no-commit --no-ff || true
-
-            if git diff --name-only --diff-filter=U | grep -q .; then
-              echo "merge_result=conflicts" >> $GITHUB_OUTPUT
-              echo "Merge conflicts detected in:"
-              git diff --name-only --diff-filter=U
-            else
-              echo "merge_result=error" >> $GITHUB_OUTPUT
-              echo "Merge failed for unknown reasons"
-            fi
-
+          else
+            echo "merge_result=error" >> "$GITHUB_OUTPUT"
+            echo "Merge failed for unknown reasons (exit code $rc)"
             git reset --hard HEAD
           fi
 
@@ -255,10 +250,10 @@ jobs:
             git fetch origin
             git checkout ${{ needs.check-merge.outputs.bot_branch }}
 
-            # 2. Fetch and merge the upstream commit to trigger conflicts
+            # 2. Fetch and merge the upstream commit (automatically drops Web UI and unused workflow paths)
             git remote add upstream https://github.com/prometheus/prometheus.git # Omit this step if you already have a remote configured for prometheus/prometheus.
             git fetch upstream
-            git merge ${{ needs.check-merge.outputs.upstream_commit }} --no-edit
+            ./scripts/merge-upstream-prometheus.sh ${{ needs.check-merge.outputs.upstream_commit }}
 
             # 3. If conflicts occur:
             #    - Edit conflicted files and resolve conflicts
@@ -277,14 +272,14 @@ jobs:
             You can review how conflicts were resolved using:
 
             \`\`\`bash
-            git show --remerge-diff
+            git show --remerge-diff -- . ':!web/ui'
             \`\`\`
 
             <details>
             <summary>Click to expand remerge diff output</summary>
 
             \`\`\`diff
-            $(git show --remerge-diff)
+            $(git show --remerge-diff -- . ':!web/ui')
             \`\`\`
 
             </details>" ${{ steps.create-conflict-pr.outputs.pull-request-number }}
@@ -361,7 +356,7 @@ jobs:
           git config user.email "mimir-github-bot[bot]@users.noreply.github.com"
 
           # Perform the merge (we know it will succeed)
-          git merge "$UPSTREAM_COMMIT" --no-edit
+          ./scripts/merge-upstream-prometheus.sh "$UPSTREAM_COMMIT"
 
       # This job uses "mimir-github-bot" instead of "github-actions bot" (secrets.GITHUB_TOKEN)
       # because any events triggered by the later don't spawn GitHub actions.

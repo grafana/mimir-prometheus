@@ -198,7 +198,13 @@ tarball: common-tarball
 docker: common-docker
 
 .PHONY: build
+ifeq ($(GO_ONLY),1)
+build:
+	$(GO) build ./cmd/prometheus
+	$(GO) build ./cmd/promtool
+else
 build: assets assets-compress common-build
+endif
 
 .PHONY: bench_tsdb
 bench_tsdb: $(PROMU)
