@@ -1,6 +1,6 @@
 ARG ARCH="amd64"
 ARG OS="linux"
-FROM quay.io/prometheus/busybox-${OS}-${ARCH}:latest
+FROM quay.io/prometheus/busybox-${OS}-${ARCH}:latest@sha256:7bc71bbd00807c58e28ad12ba1e34af525aa366aaa7711fc6e3bfe7a5053de68
 LABEL maintainer="The Prometheus Authors <prometheus-developers@googlegroups.com>"
 LABEL org.opencontainers.image.authors="The Prometheus Authors" \
       org.opencontainers.image.vendor="Prometheus" \
