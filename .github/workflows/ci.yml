@@ -304,8 +304,7 @@ jobs:
           cache_key_suffix: parser
       - run: make install-goyacc check-generated-parser
       - run: make install-golex check-generated-textparse-lexers
-      - if: false # We don't care about this in mimir-prometheus.
-        run: make check-generated-promql-functions
+      - run: make check-generated-promql-functions
       - name: Test release scripts
         run: make test-scripts
       - name: Test upstream merge script

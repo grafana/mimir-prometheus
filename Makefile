@@ -117,9 +117,15 @@ generate-promql-functions: ui-install
 	@cd $(UI_PATH)/mantine-ui && pnpm exec prettier --write --print-width 120 src/promql/functionSignatures.ts src/promql/functionDocs.tsx
 
 .PHONY: check-generated-promql-functions
+# The Web UI is dropped in mimir-prometheus, so there is nothing to check.
+ifneq ($(wildcard $(UI_PATH)/mantine-ui/src/promql/tools),)
 check-generated-promql-functions: generate-promql-functions
 	@echo ">> checking generated PromQL functions"
 	@git diff --exit-code -- $(UI_PATH)/mantine-ui/src/promql/functionSignatures.ts $(UI_PATH)/mantine-ui/src/promql/functionDocs.tsx || (echo "Generated PromQL function files are out of date. Please run 'make generate-promql-functions' and commit the changes." && false)
+else
+check-generated-promql-functions:
+	@echo '>> skipping generated PromQL functions check, Web UI not present'
+endif
 
 .PHONY: assets
 ifndef SKIP_UI_BUILD
