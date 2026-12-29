@@ -59,7 +59,9 @@ type Group struct {
 	rules                 []Rule
 	sourceTenants         []string
 	seriesInPreviousEval  []map[string]trackedSeries // One per Rule.
-	staleSeries           []trackedSeries
+	staleSeries           map[string]trackedSeries
+	recordingRules        map[string][]int
+	alertingRules         map[string][]int
 	opts                  *ManagerOptions
 	mtx                   sync.Mutex
 	evaluationTime        time.Duration // Time it took to evaluate the group.
@@ -142,7 +144,20 @@ func NewGroup(o GroupOptions) *Group {
 		opts.Logger = promslog.NewNopLogger()
 	}
 
+	// Alert rules always set alertname. Recording rules can produce either
+	// reserved metric with arbitrary labels, including alertname.
+	recordings, alerts := make(map[string][]int), make(map[string][]int)
+	for i, rule := range o.Rules {
+		index := recordings
+		if _, ok := rule.(*AlertingRule); ok {
+			index = alerts
+		}
+		index[rule.Name()] = append(index[rule.Name()], i)
+	}
+
 	return &Group{
+		recordingRules:                      recordings,
+		alertingRules:                       alerts,
 		name:                                o.Name,
 		file:                                o.File,
 		interval:                            o.Interval,
@@ -257,9 +272,7 @@ func (g *Group) run(ctx context.Context) {
 		}
 		go func(now time.Time) {
 			for _, rule := range g.seriesInPreviousEval {
-				for _, r := range rule {
-					g.staleSeries = append(g.staleSeries, r)
-				}
+				g.queueStaleSeries(rule)
 			}
 			// That can be garbage collected at this point.
 			g.seriesInPreviousEval = nil
@@ -269,7 +282,7 @@ func (g *Group) run(ctx context.Context) {
 			select {
 			case <-g.managerDone:
 			case <-time.After(2 * g.interval):
-				g.cleanupStaleSeries(ctx, now)
+				g.cleanupStaleSeries(ctx, now, g.QueryOffset(), g.staleSeries)
 			}
 		}(time.Now())
 	}()
@@ -468,59 +481,134 @@ func (g *Group) EvalTimestamp(startTime int64) time.Time {
 	return time.Unix(0, next).UTC()
 }
 
-func nameAndLabels(rule Rule) string {
-	return rule.Name() + rule.Labels().String()
-}
-
 // CopyState copies the alerting rule and staleness related state from the given group.
 //
-// Rules are matched based on their name and labels. If there are duplicates, the
-// first is matched with the first, second with the second etc.
+// Match by rule kind, name and configured labels. Among duplicates, prefer
+// unchanged definitions, then unchanged queries, then configuration order.
 func (g *Group) CopyState(from *Group) {
 	g.evaluationTime = from.evaluationTime
 	g.lastEvaluation = from.lastEvaluation
+	g.staleSeries = maps.Clone(from.staleSeries)
 
-	ruleMap := make(map[string][]int, len(from.rules))
-
-	for fi, fromRule := range from.rules {
-		nameAndLabels := nameAndLabels(fromRule)
-		l := ruleMap[nameAndLabels]
-		ruleMap[nameAndLabels] = append(l, fi)
+	type ruleKey struct {
+		name, labels string
+		alerting     bool
+	}
+	key := func(r Rule) ruleKey {
+		_, alerting := r.(*AlertingRule)
+		return ruleKey{r.Name(), r.Labels().String(), alerting}
+	}
+	type indexes struct{ old, next []int }
+	byKey := make(map[ruleKey]*indexes, len(from.rules))
+	for i, r := range from.rules {
+		k := key(r)
+		if byKey[k] == nil {
+			byKey[k] = &indexes{}
+		}
+		byKey[k].old = append(byKey[k].old, i)
+	}
+	for i, r := range g.rules {
+		if idx := byKey[key(r)]; idx != nil {
+			idx.next = append(idx.next, i)
+		}
 	}
 
-	for i, rule := range g.rules {
-		nameAndLabels := nameAndLabels(rule)
-		indexes := ruleMap[nameAndLabels]
-		if len(indexes) == 0 {
-			continue
+	for _, idx := range byKey {
+		old, next := idx.old, idx.next
+		if len(next) > 0 && (len(old) > 1 || len(next) > 1) {
+			old, next = g.copyMatchingRules(from, old, next, Rule.String)
+			old, next = g.copyMatchingRules(from, old, next, func(r Rule) string { return r.Query().String() })
 		}
-		fi := indexes[0]
-		g.seriesInPreviousEval[i] = from.seriesInPreviousEval[fi]
-		ruleMap[nameAndLabels] = indexes[1:]
-
-		ar, ok := rule.(*AlertingRule)
-		if !ok {
-			continue
-		}
-		far, ok := from.rules[fi].(*AlertingRule)
-		if !ok {
-			continue
-		}
-
-		maps.Copy(ar.active, far.active)
-	}
-
-	// Handle deleted and unmatched duplicate rules.
-	g.staleSeries = from.staleSeries
-	for fi, fromRule := range from.rules {
-		nameAndLabels := nameAndLabels(fromRule)
-		l := ruleMap[nameAndLabels]
-		if len(l) != 0 {
-			for _, series := range from.seriesInPreviousEval[fi] {
-				g.staleSeries = append(g.staleSeries, series)
+		for i, fi := range old {
+			if i < len(next) {
+				g.copyRuleState(from, fi, next[i])
+			} else {
+				g.queueStaleSeries(from.seriesInPreviousEval[fi])
 			}
 		}
 	}
+}
+
+// copyMatchingRules returns the unmatched indexes in their original order.
+// An earlier edit or insertion must not take a later rule's state.
+func (g *Group) copyMatchingRules(from *Group, old, next []int, key func(Rule) string) ([]int, []int) {
+	if len(old) == 0 || len(next) == 0 {
+		return old, next
+	}
+	byDefinition := make(map[string][]int, len(old))
+	for pos, fi := range old {
+		definition := key(from.rules[fi])
+		byDefinition[definition] = append(byDefinition[definition], pos)
+	}
+	unmatched := next[:0]
+	for _, i := range next {
+		definition := key(g.rules[i])
+		positions := byDefinition[definition]
+		if len(positions) == 0 {
+			unmatched = append(unmatched, i)
+			continue
+		}
+		pos := positions[0]
+		byDefinition[definition] = positions[1:]
+		g.copyRuleState(from, old[pos], i)
+		old[pos] = -1
+	}
+	return slices.DeleteFunc(old, func(i int) bool { return i < 0 }), unmatched
+}
+
+func (g *Group) copyRuleState(from *Group, fi, i int) {
+	g.seriesInPreviousEval[i] = from.seriesInPreviousEval[fi]
+	ar, ok := g.rules[i].(*AlertingRule)
+	if !ok {
+		return
+	}
+	far := from.rules[fi].(*AlertingRule)
+	// Readers may still hold the old rule. Its mutex cannot protect alerts
+	// that the replacement rule updates under a different mutex.
+	far.activeMtx.Lock()
+	for fp, a := range far.active {
+		copied := *a
+		ar.active[fp] = &copied
+	}
+	far.activeMtx.Unlock()
+	if far.Restored() {
+		ar.SetRestored(true)
+	}
+}
+
+func (g *Group) queueStaleSeries(series map[string]trackedSeries) {
+	if g.staleSeries == nil && len(series) > 0 {
+		g.staleSeries = make(map[string]trackedSeries, len(series))
+	}
+	maps.Copy(g.staleSeries, series)
+}
+
+func (g *Group) producers(ls labels.Labels) []int {
+	name := ls.Get(labels.MetricName)
+	recordings := g.recordingRules[name]
+	if name != alertMetricName && name != alertForStateMetricName {
+		return recordings
+	}
+	alertName := ls.Get(labels.AlertName)
+	alerts := g.alertingRules[alertName]
+	var matched []int
+	for _, i := range recordings {
+		// RecordingRule.evalWithMetadata unconditionally overwrites labels with rule.labels,
+		// so a static alertname that differs from the target series cannot produce it.
+		if rr, ok := g.rules[i].(*RecordingRule); ok {
+			if configured := rr.labels.Get(labels.AlertName); configured != "" && configured != alertName {
+				continue
+			}
+		}
+		matched = append(matched, i)
+	}
+	if len(matched) == 0 {
+		return alerts
+	}
+	if len(alerts) == 0 {
+		return matched
+	}
+	return slices.Concat(matched, alerts)
 }
 
 // Eval runs a single evaluation cycle in which all rules are evaluated sequentially.
@@ -530,6 +618,68 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 		samplesTotal    atomic.Float64
 		ruleQueryOffset = g.QueryOffset()
 	)
+	ctrl := g.opts.RuleConcurrencyController
+	if ctrl == nil {
+		ctrl = sequentialRuleEvalController{}
+	}
+	batches := ctrl.SplitGroupIntoBatches(ctx, g)
+	// Batches may run in a different order from the configuration.
+	var order []int
+	if len(batches) > 0 {
+		order = make([]int, len(g.rules))
+		pos := 0
+		for _, batch := range batches {
+			for _, i := range batch {
+				order[i] = pos
+				pos++
+			}
+		}
+	}
+
+	// Workers only publish losses after commit. Between batches, schedule
+	// each marker at its last possible producer, before later readers run.
+	lost := make([]map[string]trackedSeries, len(g.rules))
+	pending := make(map[int]map[string]trackedSeries)
+	schedule := func(series map[string]trackedSeries) {
+		for key, prev := range series {
+			last := -1
+			for _, i := range g.producers(prev.labels) {
+				if order == nil {
+					last = max(last, i)
+				} else if last < 0 || order[i] > order[last] {
+					last = i
+				}
+			}
+			if pending[last] == nil {
+				pending[last] = make(map[string]trackedSeries)
+			}
+			pending[last][key] = prev
+		}
+	}
+	schedule(g.staleSeries)
+	g.staleSeries = nil
+	finish := func(i int) {
+		schedule(lost[i])
+		lost[i] = nil
+		if series := pending[i]; len(series) > 0 {
+			g.cleanupStaleSeries(ctx, ts, ruleQueryOffset, series)
+			delete(pending, i)
+		}
+	}
+	// Removed outputs have no remaining producer.
+	if series := pending[-1]; len(series) > 0 {
+		g.cleanupStaleSeries(ctx, ts, ruleQueryOffset, series)
+		delete(pending, -1)
+	}
+	defer func() {
+		// Preserve committed losses if the group stops partway through a batch.
+		for _, series := range lost {
+			g.queueStaleSeries(series)
+		}
+		for _, series := range pending {
+			g.queueStaleSeries(series)
+		}
+	}()
 	eval := func(i int, rule Rule, cleanup func()) {
 		if cleanup != nil {
 			defer cleanup()
@@ -627,6 +777,7 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 		_, appenderSp := otel.Tracer("").Start(ctx, "newAppender")
 		app := g.opts.AppendableV2.AppenderV2(ctx)
 		appenderSp.End()
+		var candidates map[string]trackedSeries
 		seriesReturned := make(map[string]trackedSeries, len(g.seriesInPreviousEval[i]))
 		defer func() {
 			_, commitSp := otel.Tracer("").Start(ctx, "ruleCommit")
@@ -645,6 +796,7 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 				logger.Warn("Rule sample appending failed", "err", err)
 				return
 			}
+			lost[i] = candidates
 			g.seriesInPreviousEval[i] = seriesReturned
 		}()
 
@@ -722,36 +874,24 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 			if _, ok := seriesReturned[metric]; ok {
 				continue
 			}
-			// Series no longer exposed, mark it stale.
-			appOpts := g.appOpts
-			if !metadata.IsZeroHandle(prev.metadata) {
-				appOpts.Metadata = prev.metadata.Value()
+			if len(g.producers(prev.labels)) > 1 {
+				if candidates == nil {
+					candidates = make(map[string]trackedSeries)
+				}
+				candidates[metric] = prev
+				continue
 			}
-			_, err = app.Append(0, prev.labels, 0, timestamp.FromTime(ts.Add(-ruleQueryOffset)), math.Float64frombits(value.StaleNaN), nil, nil, appOpts)
-			unwrappedErr := errors.Unwrap(err)
-			if unwrappedErr == nil {
-				unwrappedErr = err
+			if _, queued := pending[i][metric]; queued {
+				continue
 			}
-			switch {
-			case unwrappedErr == nil:
-			case errors.Is(unwrappedErr, storage.ErrOutOfOrderSample),
-				errors.Is(unwrappedErr, storage.ErrTooOldSample),
-				errors.Is(unwrappedErr, storage.ErrDuplicateSampleForTimestamp):
-				// Do not count these in logging, as this is expected if series
-				// is exposed from a different rule.
-			default:
+			if err := g.appendStale(app, prev, ts.Add(-ruleQueryOffset)); err != nil {
 				logger.Warn("Adding stale sample failed", "sample", prev.labels.String(), "err", err)
+				seriesReturned[metric] = prev
 			}
 		}
 	}
 
 	var wg sync.WaitGroup
-	ctrl := g.opts.RuleConcurrencyController
-	if ctrl == nil {
-		ctrl = sequentialRuleEvalController{}
-	}
-
-	batches := ctrl.SplitGroupIntoBatches(ctx, g)
 	if len(batches) == 0 {
 		// Sequential evaluation when batches aren't set.
 		// This is the behaviour without a defined RuleConcurrencyController
@@ -763,6 +903,7 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 			default:
 			}
 			eval(i, rule, nil)
+			finish(i)
 		}
 	} else {
 		// Concurrent evaluation.
@@ -789,11 +930,13 @@ func (g *Group) Eval(ctx context.Context, ts time.Time) {
 			}
 			// It is important that we finish processing any rules in this current batch - before we move into the next one.
 			wg.Wait()
+			for _, i := range batch {
+				finish(i)
+			}
 		}
 	}
 
 	g.metrics.GroupSamples.WithLabelValues(GroupKey(g.File(), g.Name())).Set(samplesTotal.Load())
-	g.cleanupStaleSeries(ctx, ts)
 }
 
 func (g *Group) incrementEvalFailures(err error) {
@@ -816,39 +959,56 @@ func (g *Group) QueryOffset() time.Duration {
 	return time.Duration(0)
 }
 
-func (g *Group) cleanupStaleSeries(ctx context.Context, ts time.Time) {
-	if len(g.staleSeries) == 0 {
+func (g *Group) appendStale(app storage.AppenderV2, s trackedSeries, ts time.Time) error {
+	opts := g.appOpts
+	if !metadata.IsZeroHandle(s.metadata) {
+		opts.Metadata = s.metadata.Value()
+	}
+	_, err := app.Append(0, s.labels, 0, timestamp.FromTime(ts), math.Float64frombits(value.StaleNaN), nil, nil, opts)
+	// Non-retryable storage rejections: sample is out of bounds, too old,
+	// out of order, or duplicates an existing timestamp (e.g. from another rule).
+	if errors.Is(err, storage.ErrOutOfBounds) ||
+		errors.Is(err, storage.ErrOutOfOrderSample) ||
+		errors.Is(err, storage.ErrTooOldSample) ||
+		errors.Is(err, storage.ErrDuplicateSampleForTimestamp) {
+		return nil
+	}
+	return err
+}
+
+func (g *Group) cleanupStaleSeries(ctx context.Context, ts time.Time, queryOffset time.Duration, series map[string]trackedSeries) {
+	// Failed rules retain their previous output. A group being removed
+	// has already released all its output maps.
+	if g.seriesInPreviousEval != nil {
+		for key, prev := range series {
+			for _, i := range g.producers(prev.labels) {
+				if _, live := g.seriesInPreviousEval[i][key]; live {
+					delete(series, key)
+					break
+				}
+			}
+		}
+	}
+	if len(series) == 0 {
 		return
 	}
+	var retry map[string]trackedSeries
 	app := g.opts.AppendableV2.AppenderV2(ctx)
-	queryOffset := g.QueryOffset()
-	for _, s := range g.staleSeries {
-		// Rule that produced series no longer configured, mark it stale.
-		appOpts := g.appOpts
-		if !metadata.IsZeroHandle(s.metadata) {
-			appOpts.Metadata = s.metadata.Value()
-		}
-		_, err := app.Append(0, s.labels, 0, timestamp.FromTime(ts.Add(-queryOffset)), math.Float64frombits(value.StaleNaN), nil, nil, appOpts)
-		unwrappedErr := errors.Unwrap(err)
-		if unwrappedErr == nil {
-			unwrappedErr = err
-		}
-		switch {
-		case unwrappedErr == nil:
-		case errors.Is(unwrappedErr, storage.ErrOutOfOrderSample),
-			errors.Is(unwrappedErr, storage.ErrTooOldSample),
-			errors.Is(unwrappedErr, storage.ErrDuplicateSampleForTimestamp):
-			// Do not count these in logging, as this is expected if series
-			// is exposed from a different rule.
-		default:
-			g.logger.Warn("Adding stale sample for previous configuration failed", "sample", s.labels, "err", err)
+	ts = ts.Add(-queryOffset)
+	for key, s := range series {
+		if err := g.appendStale(app, s, ts); err != nil {
+			g.logger.Warn("Adding stale sample failed", "sample", s.labels, "err", err)
+			if retry == nil {
+				retry = make(map[string]trackedSeries)
+			}
+			retry[key] = s
 		}
 	}
 	if err := app.Commit(); err != nil {
-		g.logger.Warn("Stale sample appending for previous configuration failed", "err", err)
-	} else {
-		g.staleSeries = nil
+		g.logger.Warn("Stale sample appending failed", "err", err)
+		retry = series
 	}
+	g.queueStaleSeries(retry)
 }
 
 // RestoreForState restores the 'for' state of the alerts
@@ -877,7 +1037,7 @@ func (g *Group) RestoreForState(ts time.Time) {
 
 	for _, rule := range g.Rules() {
 		alertRule, ok := rule.(*AlertingRule)
-		if !ok {
+		if !ok || alertRule.Restored() {
 			continue
 		}
 
