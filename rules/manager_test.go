@@ -41,6 +41,7 @@ import (
 	"go.uber.org/atomic"
 	"go.yaml.in/yaml/v2"
 
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/metadata"
 	"github.com/prometheus/prometheus/model/rulefmt"
@@ -859,7 +860,7 @@ func TestCopyState(t *testing.T) {
 		},
 		evaluationTime: time.Second,
 	}
-	oldGroup.rules[0].(*AlertingRule).active[42] = nil
+	oldGroup.rules[0].(*AlertingRule).active[42] = &Alert{}
 	newGroup := &Group{
 		rules: []Rule{
 			NewRecordingRule("rule3", nil, labels.FromStrings("l1", "v0")),
@@ -887,9 +888,652 @@ func TestCopyState(t *testing.T) {
 	}
 	require.Equal(t, want, newGroup.seriesInPreviousEval)
 	require.Equal(t, oldGroup.rules[0], newGroup.rules[3])
+	require.NotSame(t, oldGroup.rules[0].(*AlertingRule).active[42], newGroup.rules[3].(*AlertingRule).active[42])
 	require.Equal(t, oldGroup.evaluationTime, newGroup.evaluationTime)
 	require.Equal(t, oldGroup.lastEvaluation, newGroup.lastEvaluation)
-	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
+	require.Equal(t, map[string]trackedSeries{"r3c": {labels: labels.FromStrings("l1", "v3")}}, newGroup.staleSeries)
+}
+
+func TestCopyStateRestoredAlerts(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	app := teststorage.NewAppendable()
+	var queried []string
+	querier := &storage.MockQuerier{
+		SelectMockFunction: func(_ bool, _ *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+			for _, m := range matchers {
+				if m.Name == labels.AlertName {
+					queried = append(queried, m.Value)
+				}
+			}
+			return storage.EmptySeriesSet()
+		},
+	}
+	opts := &ManagerOptions{
+		AppendableV2: app,
+		Queryable:    &storage.MockQueryable{MockQuerier: querier},
+		QueryFunc: func(_ context.Context, _ string, ts time.Time) (promql.Vector, error) {
+			return promql.Vector{{T: ts.UnixMilli(), F: 1}}, nil
+		},
+		NotifyFunc:           func(context.Context, string, ...*Alert) {},
+		RestoreNewRuleGroups: true,
+	}
+	alert := func(name, query string, restored bool) *AlertingRule {
+		t.Helper()
+		expr, err := testParser.ParseExpr(query)
+		require.NoError(t, err)
+		return NewAlertingRule(name, expr, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", restored, nil)
+	}
+	old := NewGroup(GroupOptions{
+		Opts: opts, Interval: interval, Rules: []Rule{alert("Existing", "vector(1)", true)},
+	})
+	old.Eval(t.Context(), start)
+	require.Len(t, app.ResultSamples(), 2)
+
+	edited := alert("Existing", "vector(1) * 1", false)
+	added := alert("New", "vector(1)", false)
+	group := NewGroup(GroupOptions{
+		Opts: opts, Interval: interval, ShouldRestore: true, Rules: []Rule{added, edited},
+	})
+	group.CopyState(old)
+
+	// Group.run evaluates twice before it calls RestoreForState.
+	for i := 1; i <= 2; i++ {
+		ts := start.Add(time.Duration(i) * interval)
+		group.Eval(t.Context(), ts)
+		require.Equal(t, StateFiring, edited.State())
+		require.Equal(t, start, edited.ActiveAlerts()[0].ActiveAt)
+		require.False(t, added.Restored())
+		samples := app.ResultSamples()
+		require.Len(t, samples, 2*(i+1))
+		require.ElementsMatch(t, []teststorage.Sample{
+			{L: labels.FromStrings("__name__", "ALERTS", "alertname", "Existing", "alertstate", "firing"), T: ts.UnixMilli(), V: 1},
+			{L: labels.FromStrings("__name__", "ALERTS_FOR_STATE", "alertname", "Existing"), T: ts.UnixMilli(), V: float64(start.Unix())},
+		}, samples[2*i:])
+	}
+	group.RestoreForState(start.Add(2 * interval))
+	require.Equal(t, []string{"New"}, queried)
+	require.True(t, added.Restored())
+}
+
+func TestCopyStateRestorationMatching(t *testing.T) {
+	expr, err := testParser.ParseExpr("vector(1)")
+	require.NoError(t, err)
+	alert := func(instance string, restored bool) *AlertingRule {
+		return NewAlertingRule("Test", expr, 0, 0, labels.FromStrings("instance", instance), labels.EmptyLabels(), labels.EmptyLabels(), "", restored, nil)
+	}
+	old := NewGroup(GroupOptions{Rules: []Rule{alert("a", true), alert("a", false), alert("b", false)}})
+	first, second, changed := alert("a", false), alert("a", false), alert("c", false)
+	// A manager that doesn't restore new groups initializes replacement rules as restored.
+	ready := alert("b", true)
+	group := NewGroup(GroupOptions{Rules: []Rule{first, second, changed, ready}})
+	group.CopyState(old)
+	require.True(t, first.Restored())
+	require.False(t, second.Restored())
+	require.False(t, changed.Restored())
+	require.True(t, ready.Restored())
+}
+
+func TestCopyStatePartialDeletion(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	for _, tc := range []struct{ keep, remove string }{{"a", "b"}, {"b", "a"}} {
+		t.Run("keep_"+tc.keep, func(t *testing.T) {
+			instances := map[string]string{}
+			alert := func(instance string, restored bool) *AlertingRule {
+				t.Helper()
+				expr, err := testParser.ParseExpr(fmt.Sprintf(`repro_input{instance=%q} == 1`, instance))
+				require.NoError(t, err)
+				instances[expr.String()] = instance
+				return NewAlertingRule("Same", expr, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", restored, nil)
+			}
+			app := teststorage.NewAppendable()
+			opts := &ManagerOptions{
+				AppendableV2: app,
+				QueryFunc: func(_ context.Context, query string, ts time.Time) (promql.Vector, error) {
+					return promql.Vector{{Metric: labels.FromStrings("instance", instances[query]), T: ts.UnixMilli(), F: 1}}, nil
+				},
+				NotifyFunc: func(context.Context, string, ...*Alert) {},
+			}
+			old := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("a", true), alert("b", true)}})
+			old.Eval(t.Context(), start)
+			require.Len(t, app.ResultSamples(), 4)
+			app.ResultReset()
+
+			survivor := alert(tc.keep, false)
+			group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{survivor}, ShouldRestore: true})
+			group.CopyState(old)
+			ts := start.Add(interval)
+			group.Eval(t.Context(), ts)
+
+			// Check every attempted write. A TSDB can reject stale overwrites
+			// at the same timestamp without the evaluation returning an error.
+			stale := math.Float64frombits(value.StaleNaN)
+			teststorage.RequireEqual(t, []teststorage.Sample{
+				{L: labels.FromStrings("__name__", "ALERTS", "alertname", "Same", "alertstate", "firing", "instance", tc.keep), T: ts.UnixMilli(), V: 1},
+				{L: labels.FromStrings("__name__", "ALERTS_FOR_STATE", "alertname", "Same", "instance", tc.keep), T: ts.UnixMilli(), V: float64(start.Unix())},
+				{L: labels.FromStrings("__name__", "ALERTS", "alertname", "Same", "alertstate", "firing", "instance", tc.remove), T: ts.UnixMilli(), V: stale},
+				{L: labels.FromStrings("__name__", "ALERTS_FOR_STATE", "alertname", "Same", "instance", tc.remove), T: ts.UnixMilli(), V: stale},
+			}, app.ResultSamples())
+			require.Equal(t, start, survivor.ActiveAlerts()[0].ActiveAt)
+		})
+	}
+}
+
+func TestCopyStateDuplicateRuleEdits(t *testing.T) {
+	start := time.Unix(1700000000, 0).UTC()
+	const interval = 20 * time.Second
+	alert := func(query string, hold time.Duration, restored bool) *AlertingRule {
+		t.Helper()
+		expr, err := testParser.ParseExpr(query)
+		require.NoError(t, err)
+		return NewAlertingRule("Same", expr, hold, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", restored, nil)
+	}
+	app := teststorage.NewAppendable()
+	opts := &ManagerOptions{
+		AppendableV2: app,
+		QueryFunc: func(_ context.Context, query string, ts time.Time) (promql.Vector, error) {
+			instance := strings.TrimPrefix(query, "edited_")
+			return promql.Vector{{Metric: labels.FromStrings("instance", instance), T: ts.UnixMilli(), F: 1}}, nil
+		},
+		NotifyFunc: func(context.Context, string, ...*Alert) {},
+	}
+	old := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("a", 0, true), alert("b", 0, true)}})
+	old.Eval(t.Context(), start)
+
+	t.Run("delete first and change hold on second", func(t *testing.T) {
+		survivor := alert("b", time.Second, false)
+		group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{survivor}})
+		group.CopyState(old)
+		group.Eval(t.Context(), start.Add(interval))
+		require.Equal(t, StateFiring, survivor.State())
+		require.Equal(t, start, survivor.ActiveAlerts()[0].ActiveAt)
+	})
+
+	t.Run("insert before unchanged rules", func(t *testing.T) {
+		added, b, a := alert("c", 0, false), alert("b", 0, false), alert("a", 0, false)
+		group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{added, b, a}})
+		group.CopyState(old)
+		require.False(t, added.Restored())
+		require.Equal(t, "a", a.ActiveAlerts()[0].Labels.Get("instance"))
+		require.Equal(t, "b", b.ActiveAlerts()[0].Labels.Get("instance"))
+	})
+
+	t.Run("deleted rule shared the surviving series", func(t *testing.T) {
+		shared := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("a", 0, true), alert("edited_a", 0, true)}})
+		shared.Eval(t.Context(), start)
+		group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("a", 0, false)}})
+		group.CopyState(shared)
+		app.ResultReset()
+		group.Eval(t.Context(), start.Add(interval))
+		samples := app.ResultSamples()
+		require.Len(t, samples, 2)
+		require.Equal(t, 1.0, samples[0].V)
+		require.Equal(t, float64(start.Unix()), samples[1].V)
+	})
+
+	t.Run("edited rules exchange series", func(t *testing.T) {
+		group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("edited_b", 0, false), alert("edited_a", 0, false)}})
+		group.CopyState(old)
+		app.ResultReset()
+		group.Eval(t.Context(), start.Add(interval))
+		samples := app.ResultSamples()
+		require.Len(t, samples, 4)
+		for _, s := range samples {
+			require.False(t, s.IsStale(), s.String())
+		}
+	})
+}
+
+func TestCopyStateSharedAlertOutputs(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	for _, tc := range []struct {
+		name            string
+		reverse, shared bool
+	}{
+		{name: "swap queries"},
+		{name: "swap queries in reverse order", reverse: true},
+		{name: "one producer stops on second tick", shared: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			team := labels.EmptyLabels()
+			if !tc.shared {
+				team = labels.FromStrings("team", "red")
+			}
+			alert := func(query string, configured labels.Labels, restored bool) *AlertingRule {
+				t.Helper()
+				expr, err := testParser.ParseExpr(query)
+				require.NoError(t, err)
+				return NewAlertingRule("Same", expr, 0, 0, configured, labels.EmptyLabels(), labels.EmptyLabels(), "", restored, nil)
+			}
+			app := teststorage.NewAppendable().Then(teststorage.New(t))
+			opts := &ManagerOptions{
+				AppendableV2: app,
+				QueryFunc: func(_ context.Context, query string, ts time.Time) (promql.Vector, error) {
+					if tc.shared {
+						if query == "b" && ts.Equal(start.Add(2*interval)) {
+							return nil, nil
+						}
+						query = "a"
+					}
+					return promql.Vector{{Metric: labels.FromStrings("instance", query, "team", "red"), T: ts.UnixMilli(), F: 1}}, nil
+				},
+				NotifyFunc: func(context.Context, string, ...*Alert) {},
+			}
+			old := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("a", labels.EmptyLabels(), true), alert("b", team, true)}})
+			old.Eval(t.Context(), start)
+			require.Len(t, app.ResultSamples(), 4)
+
+			// Different configured labels can still yield identical output labels.
+			rules := []Rule{alert("b", labels.EmptyLabels(), false), alert("a", team, false)}
+			instances := []string{"b", "a"}
+			if tc.reverse {
+				rules[0], rules[1] = rules[1], rules[0]
+				instances = []string{"a", "b"}
+			}
+			activeAt := start.Add(interval)
+			if tc.shared {
+				activeAt = start
+				instances = []string{"a", "a"}
+			}
+			group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: rules})
+			group.CopyState(old)
+			for tick := 1; tick <= 2; tick++ {
+				ts := start.Add(time.Duration(tick) * interval)
+				app.ResultReset()
+				group.Eval(t.Context(), ts)
+				for _, rule := range rules {
+					require.NoError(t, rule.LastError())
+				}
+				if tc.shared && tick == 2 {
+					instances = []string{"a"}
+				}
+				var want []teststorage.Sample
+				for _, instance := range instances {
+					want = append(want,
+						teststorage.Sample{L: labels.FromStrings("__name__", "ALERTS", "alertname", "Same", "alertstate", "firing", "instance", instance, "team", "red"), T: ts.UnixMilli(), V: 1},
+						teststorage.Sample{L: labels.FromStrings("__name__", "ALERTS_FOR_STATE", "alertname", "Same", "instance", instance, "team", "red"), T: ts.UnixMilli(), V: float64(activeAt.Unix())},
+					)
+				}
+				teststorage.RequireEqual(t, want, app.ResultSamples())
+			}
+		})
+	}
+}
+
+func TestStaleAlertsVisibleToLaterRules(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	parse := func(query string) parser.Expr {
+		t.Helper()
+		expr, err := testParser.ParseExpr(query)
+		require.NoError(t, err)
+		return expr
+	}
+	alert := func(name, query string) Rule {
+		return NewAlertingRule(name, parse(query), 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil)
+	}
+	for _, tc := range []struct {
+		name       string
+		other      Rule
+		metric     string
+		concurrent bool
+		want       []int
+	}{
+		{"unrelated alert", alert("B", "vector(1)"), alertMetricName, false, []int{1, 0, 0}},
+		{"shared alert", alert("A", "vector(time()) < 1700000040"), alertMetricName, false, []int{1, 1, 0}},
+		{"shared alert in reordered batches", alert("A", "vector(time()) < 1700000020"), alertMetricName, true, []int{1, 0, 0}},
+		{"recorded alert", NewRecordingRule(alertMetricName, parse("vector(time()) == 1700000020"), labels.FromStrings("alertname", "A", "alertstate", "firing")), alertMetricName, false, []int{1, 1, 0}},
+		{"recorded alert different alertname", NewRecordingRule(alertMetricName, parse("vector(time()) == 1700000020"), labels.FromStrings("alertname", "B", "alertstate", "firing")), alertMetricName, false, []int{1, 0, 0}},
+		{"recorded alert dynamic alertname", NewRecordingRule(alertMetricName, parse(`label_replace(vector(time()) == 1700000020, "alertname", "A", "", "")`), labels.FromStrings("alertstate", "firing")), alertMetricName, false, []int{1, 1, 0}},
+		{"recorded state", NewRecordingRule(alertForStateMetricName, parse("vector(time()) == 1700000020"), labels.FromStrings("alertname", "A")), alertForStateMetricName, false, []int{1, 1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := teststorage.New(t)
+			query := EngineQueryFunc(testEngine(t), db)
+			opts := &ManagerOptions{AppendableV2: db, QueryFunc: query, NotifyFunc: func(context.Context, string, ...*Alert) {}}
+			rules := []Rule{
+				alert("A", "vector(time()) < 1700000020"),
+				tc.other,
+				NewRecordingRule("observed", parse(tc.metric+`{alertname="A"}`), labels.EmptyLabels()),
+			}
+			if tc.concurrent {
+				// The second alert runs in the first batch. The first alert
+				// must wait for source, then cleanup must precede observed.
+				rules[0] = alert("A", "source")
+				rules = append([]Rule{NewRecordingRule("source", parse("vector(time()) < 1700000020"), labels.EmptyLabels())}, rules...)
+				ruleDependencyController{}.AnalyseRules(rules)
+				opts.RuleConcurrencyController = newRuleConcurrencyController(2)
+			}
+			group := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: rules})
+			for tick, want := range tc.want {
+				ts := start.Add(time.Duration(tick) * interval)
+				group.Eval(t.Context(), ts)
+				for _, r := range rules {
+					require.NoError(t, r.LastError())
+				}
+				got, err := query(t.Context(), "observed", ts)
+				require.NoError(t, err)
+				require.Len(t, got, want, "tick %d", tick)
+			}
+		})
+	}
+}
+
+func TestStaleSeriesPartialAppendFailure(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	meta := metadata.Metadata{Help: "original help"}
+	for _, recoverSeries := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returns=%t", recoverSeries), func(t *testing.T) {
+			app := teststorage.NewAppendable()
+			opts := &ManagerOptions{
+				AppendableV2:   app,
+				AppendMetadata: true,
+				QueryFunc: func(_ context.Context, query string, ts time.Time) (promql.Vector, error) {
+					if query == "a" && ts.Equal(start) {
+						return promql.Vector{
+							{Metric: labels.FromStrings("id", "x"), T: ts.UnixMilli(), F: 1},
+							{Metric: labels.FromStrings("id", "y"), T: ts.UnixMilli(), F: 1},
+						}, nil
+					}
+					if recoverSeries && query == "b" && ts.Equal(start.Add(2*interval)) {
+						return promql.Vector{{Metric: labels.FromStrings("id", "x"), T: ts.UnixMilli(), F: 2}}, nil
+					}
+					return nil, nil
+				},
+			}
+			newGroup := func() *Group {
+				var rules []Rule
+				for _, q := range []string{"a", "b"} {
+					expr, err := testParser.ParseExpr(q)
+					require.NoError(t, err)
+					rules = append(rules, NewRecordingRuleWithMetadata("result", expr, labels.EmptyLabels(), meta))
+				}
+				return NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: rules})
+			}
+			group := newGroup()
+			group.Eval(t.Context(), start)
+			require.Len(t, app.ResultSamples(), 2)
+			app.ResultReset()
+			app.WithErrs(func(ls labels.Labels) error {
+				if ls.Get("id") == "x" {
+					return errors.New("temporary append failure")
+				}
+				return nil
+			}, nil, nil)
+			group.Eval(t.Context(), start.Add(interval))
+			require.Len(t, group.staleSeries, 1)
+			require.Len(t, app.ResultSamples(), 1)
+			require.True(t, app.ResultSamples()[0].IsStale())
+			require.Equal(t, "y", app.ResultSamples()[0].L.Get("id"))
+
+			app.ResultReset()
+			app.WithErrs(nil, nil, nil)
+			next := newGroup()
+			next.CopyState(group)
+			ts := start.Add(2 * interval)
+			next.Eval(t.Context(), ts)
+			require.Empty(t, next.staleSeries)
+			want := math.Float64frombits(value.StaleNaN)
+			if recoverSeries {
+				want = 2
+			}
+			teststorage.RequireEqual(t, []teststorage.Sample{{
+				L: labels.FromStrings("__name__", "result", "id", "x"), T: ts.UnixMilli(), V: want, M: meta,
+			}}, app.ResultSamples())
+		})
+	}
+}
+
+type staleCountingStore struct {
+	storage.Appendable
+	storage.AppendableV2
+	mu         sync.Mutex
+	injectErr  error
+	staleCalls int
+	staleErrs  []error
+}
+
+type staleCountingApp struct {
+	storage.AppenderV2
+	s *staleCountingStore
+}
+
+func (s *staleCountingStore) AppenderV2(ctx context.Context) storage.AppenderV2 {
+	return &staleCountingApp{AppenderV2: s.AppendableV2.AppenderV2(ctx), s: s}
+}
+
+func (a *staleCountingApp) Append(ref storage.SeriesRef, l labels.Labels, st, ts int64, v float64, h *histogram.Histogram, fh *histogram.FloatHistogram, opts storage.AOptions) (storage.SeriesRef, error) {
+	if value.IsStaleNaN(v) {
+		a.s.mu.Lock()
+		injected := a.s.injectErr
+		a.s.mu.Unlock()
+		if injected != nil {
+			a.s.mu.Lock()
+			a.s.staleCalls++
+			a.s.staleErrs = append(a.s.staleErrs, injected)
+			a.s.mu.Unlock()
+			return 0, injected
+		}
+	}
+	r, err := a.AppenderV2.Append(ref, l, st, ts, v, h, fh, opts)
+	if value.IsStaleNaN(v) {
+		a.s.mu.Lock()
+		a.s.staleCalls++
+		if err != nil {
+			a.s.staleErrs = append(a.s.staleErrs, err)
+		}
+		a.s.mu.Unlock()
+	}
+	return r, err
+}
+
+func TestStaleSeriesNonRetryableStorageErrors(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	cases := []struct {
+		name     string
+		target   error
+		inject   error
+		truncate bool
+	}{
+		{"ErrOutOfBounds", storage.ErrOutOfBounds, storage.ErrOutOfBounds, false},
+		{"ErrOutOfBounds_wrapped", storage.ErrOutOfBounds, fmt.Errorf("wrap: %w", storage.ErrOutOfBounds), false},
+		{"ErrTooOldSample", storage.ErrTooOldSample, storage.ErrTooOldSample, false},
+		{"ErrTooOldSample_wrapped", storage.ErrTooOldSample, fmt.Errorf("wrap: %w", storage.ErrTooOldSample), false},
+		{"ErrOutOfOrderSample", storage.ErrOutOfOrderSample, storage.ErrOutOfOrderSample, false},
+		{"ErrOutOfOrderSample_wrapped", storage.ErrOutOfOrderSample, fmt.Errorf("wrap: %w", storage.ErrOutOfOrderSample), false},
+		{"ErrDuplicateSampleForTimestamp", storage.ErrDuplicateSampleForTimestamp, storage.ErrDuplicateSampleForTimestamp, false},
+		{"ErrDuplicateSampleForTimestamp_wrapped", storage.ErrDuplicateSampleForTimestamp, fmt.Errorf("wrap: %w", storage.ErrDuplicateSampleForTimestamp), false},
+		{"real_tsdb_head_truncate", storage.ErrOutOfBounds, nil, true},
+	}
+
+	for _, shared := range []bool{false, true} {
+		mode := "single"
+		if shared {
+			mode = "shared"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				db := teststorage.New(t)
+				s := &staleCountingStore{AppendableV2: db}
+				alert := func(q string) *AlertingRule {
+					e, err := testParser.ParseExpr(q)
+					require.NoError(t, err)
+					return NewAlertingRule("A", e, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil)
+				}
+				opts := &ManagerOptions{
+					AppendableV2: s,
+					NotifyFunc:   func(context.Context, string, ...*Alert) {},
+					QueryFunc: func(_ context.Context, _ string, ts time.Time) (promql.Vector, error) {
+						if ts.Equal(start) {
+							return promql.Vector{{Metric: labels.FromStrings("instance", "x"), T: ts.UnixMilli(), F: 1}}, nil
+						}
+						return nil, nil
+					},
+				}
+				rs := []Rule{alert("a")}
+				if shared {
+					rs = append(rs, alert("b"))
+				}
+				g := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: rs})
+				g.Eval(t.Context(), start)
+				require.Zero(t, s.staleCalls)
+
+				if tc.truncate {
+					require.NoError(t, db.Head().Truncate(start.Add(time.Hour).UnixMilli()))
+				} else {
+					s.mu.Lock()
+					s.injectErr = tc.inject
+					s.mu.Unlock()
+				}
+
+				counts := make([]int, 0, 4)
+				for tick := 1; tick <= 4; tick++ {
+					before := s.staleCalls
+					g.Eval(t.Context(), start.Add(time.Duration(tick)*interval))
+					counts = append(counts, s.staleCalls-before)
+					require.Empty(t, g.staleSeries, "tick %d", tick)
+					for i := range g.seriesInPreviousEval {
+						require.Empty(t, g.seriesInPreviousEval[i], "tick %d rule %d", tick, i)
+					}
+				}
+				require.Equal(t, []int{2, 0, 0, 0}, counts)
+				require.Len(t, s.staleErrs, 2)
+				for _, err := range s.staleErrs {
+					require.ErrorIs(t, err, tc.target)
+				}
+			})
+		}
+	}
+}
+
+func TestStaleSeriesDynamicQueryOffset(t *testing.T) {
+	const interval = 20 * time.Second
+	start := time.Unix(1700000000, 0).UTC()
+	for _, tc := range []struct {
+		name     string
+		initial  time.Duration
+		modified time.Duration
+	}{
+		{"increase_1m_to_2m", time.Minute, 2 * time.Minute},
+		{"decrease_2m_to_1m", 2 * time.Minute, time.Minute},
+	} {
+		t.Run("shared/"+tc.name, func(t *testing.T) {
+			offset := atomic.NewInt64(int64(tc.initial))
+			offsetCalls := atomic.NewInt64(0)
+			db := teststorage.New(t)
+			q := EngineQueryFunc(testEngine(t), db)
+			tick := 0
+			alert := func(expr string) *AlertingRule {
+				e, err := testParser.ParseExpr(expr)
+				require.NoError(t, err)
+				return NewAlertingRule("A", e, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil)
+			}
+			opts := &ManagerOptions{
+				AppendableV2: db,
+				NotifyFunc:   func(context.Context, string, ...*Alert) {},
+				DefaultRuleQueryOffset: func() time.Duration {
+					offsetCalls.Inc()
+					return time.Duration(offset.Load())
+				},
+				QueryFunc: func(ctx context.Context, expr string, ts time.Time) (promql.Vector, error) {
+					if expr == "a" || expr == "b" {
+						if tick == 1 && expr == "b" {
+							offset.Store(int64(tc.modified))
+						}
+						if tick == 0 {
+							return promql.Vector{{Metric: labels.FromStrings("instance", "x"), T: ts.UnixMilli(), F: 1}}, nil
+						}
+						return nil, nil
+					}
+					return q(ctx, expr, ts)
+				},
+			}
+			g := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{alert("a"), alert("b")}})
+			g.Eval(t.Context(), start)
+			tick = 1
+			offsetCalls.Store(0)
+			evalTS := start.Add(interval)
+			g.Eval(t.Context(), evalTS)
+			require.Equal(t, int64(1), offsetCalls.Load())
+			got, err := q(t.Context(), `ALERTS{alertname="A"}`, evalTS.Add(-tc.initial))
+			require.NoError(t, err)
+			require.Empty(t, got, "stale marker must use Eval's ruleQueryOffset snapshot")
+		})
+
+		t.Run("deleted_rule_pending/"+tc.name, func(t *testing.T) {
+			offset := atomic.NewInt64(int64(tc.initial))
+			offsetCalls := atomic.NewInt64(0)
+			flipOnRead := atomic.NewBool(false)
+			db := teststorage.New(t)
+			q := EngineQueryFunc(testEngine(t), db)
+			e, err := testParser.ParseExpr("a")
+			require.NoError(t, err)
+			opts := &ManagerOptions{
+				AppendableV2: db,
+				NotifyFunc:   func(context.Context, string, ...*Alert) {},
+				DefaultRuleQueryOffset: func() time.Duration {
+					offsetCalls.Inc()
+					d := time.Duration(offset.Load())
+					if flipOnRead.Load() {
+						offset.Store(int64(tc.modified))
+					}
+					return d
+				},
+				QueryFunc: func(ctx context.Context, expr string, ts time.Time) (promql.Vector, error) {
+					if expr == "a" {
+						if ts.Equal(start.Add(-tc.initial)) {
+							return promql.Vector{{Metric: labels.FromStrings("instance", "x"), T: ts.UnixMilli(), F: 1}}, nil
+						}
+						return nil, nil
+					}
+					return q(ctx, expr, ts)
+				},
+			}
+			oldGroup := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: []Rule{
+				NewAlertingRule("A", e, 0, 0, labels.EmptyLabels(), labels.EmptyLabels(), labels.EmptyLabels(), "", true, nil),
+			}})
+			oldGroup.Eval(t.Context(), start)
+
+			newGroup := NewGroup(GroupOptions{Opts: opts, Interval: interval, Rules: nil})
+			newGroup.CopyState(oldGroup)
+			offsetCalls.Store(0)
+			flipOnRead.Store(true)
+			evalTS := start.Add(interval)
+			newGroup.Eval(t.Context(), evalTS)
+			require.Equal(t, int64(1), offsetCalls.Load())
+			got, err := q(t.Context(), `ALERTS{alertname="A"}`, evalTS.Add(-tc.initial))
+			require.NoError(t, err)
+			require.Empty(t, got, "pending[-1] stale marker must use Eval's ruleQueryOffset snapshot")
+		})
+	}
+}
+
+func TestCopyStateDoesNotMutateSourceStaleSeries(t *testing.T) {
+	oldGroup := &Group{
+		rules: []Rule{
+			NewRecordingRule("deleted", nil, labels.FromStrings("l1", "v1")),
+		},
+		staleSeries: map[string]trackedSeries{
+			"existing": {labels: labels.FromStrings("__name__", "existing")},
+		},
+		seriesInPreviousEval: []map[string]trackedSeries{
+			{"deleted": {labels: labels.FromStrings("__name__", "deleted", "l1", "v1")}},
+		},
+	}
+	newGroup := &Group{
+		rules:                []Rule{},
+		seriesInPreviousEval: []map[string]trackedSeries{},
+	}
+	newGroup.CopyState(oldGroup)
+	require.Len(t, oldGroup.staleSeries, 1)
+	require.Contains(t, oldGroup.staleSeries, "existing")
+	require.Len(t, newGroup.staleSeries, 2)
+	require.Contains(t, newGroup.staleSeries, "existing")
+	require.Contains(t, newGroup.staleSeries, "deleted")
 }
 
 func TestDeletedRuleMarkedStale(t *testing.T) {
@@ -915,7 +1559,7 @@ func TestDeletedRuleMarkedStale(t *testing.T) {
 		metrics: NewGroupMetrics(nil),
 	}
 	newGroup.CopyState(oldGroup)
-	require.Equal(t, []trackedSeries{{labels: labels.FromStrings("l1", "v1"), metadata: unique.Make(staleMeta)}}, newGroup.staleSeries)
+	require.Equal(t, map[string]trackedSeries{"r1": {labels: labels.FromStrings("l1", "v1"), metadata: unique.Make(staleMeta)}}, newGroup.staleSeries)
 
 	newGroup.Eval(context.Background(), time.Unix(0, 0))
 	teststorage.RequireEqual(t, []teststorage.Sample{{
